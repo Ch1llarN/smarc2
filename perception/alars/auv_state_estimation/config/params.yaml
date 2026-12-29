@@ -5,8 +5,31 @@
     z_water: 0.0
 
     topics:
-      camera_info: "gimbal_camera/camera/camera_info"
-      input_polygon: "alars_detection/auv_obb"          
-      output_projected_polygon: "alars_projection/auv_obb"   
-      rviz:
-        camera_rays: "rviz/projection_rays"
+      input_polygon: "estimated_auv_obb"
+      projected_polygon: "alars_projection/debug_projected_polygon"
+      projected_auv_head: "alars_projection/auv_head"
+      camera_rays: "rviz/projection_rays"
+      estimated_pose: "alars_projection/debug_pose"
+
+    frames:
+      map: "map"
+      camera: "z1_optical_frame"
+      estimated_auv: "estimated_auv"
+
+    camera_info: "sim_1080p_cam_params.yaml"
+
+    gating_prob: 0.99
+
+    motion:
+      sigma_a: 0.01
+      sigma_yaw: 0.1 
+
+    measurement:
+      sigma_pos: 0.1
+      sigma_yaw: 0.1
+
+    initialization:
+      meas_needed: 5
+      pos_max_spread: 0.5
+      yaw_max_spread: 0.5
+

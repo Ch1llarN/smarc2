@@ -32,8 +32,8 @@ string GIMBAL_CAMERA_LINK = 'z1_global_camera_link'
 string FISHEYE_CAMERA_LINK = 'fisheye_camera_link'
 
 # optical frames: z "depth", x "right", y "down" with top-left origin
-# string GIMBAL_OPTICAL_FRAME = 'z1_optical_frame'
-string GIMBAL_OPTICAL_FRAME = 'z1_global_optical_frame'
+string GIMBAL_OPTICAL_FRAME = 'z1_optical_frame'
+# string GIMBAL_OPTICAL_FRAME = 'z1_global_optical_frame'
 string FISHEYE_OPTICAL_FRAME = 'fisheye_optical_frame'
 
 

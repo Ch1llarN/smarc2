@@ -154,7 +154,7 @@ class Initializer:
             P0[2, 2] = 0.5
             P0[3, 3] = 1.0
             P0[4, 4] = 1.0
-        elif self.motion_model_type == "depth" or self.motion_model_type == "wave" or self.motion_model_type == "oscillator":
+        elif self.motion_model_type == "depth" or self.motion_model_type == "oscillator":
             X0 = np.array([[pos_mean[0]], [pos_mean[1]], [0], [yaw_mean], [0.0], [0.0], [0.0]])
             P0[2, 2] = 1.0
             P0[3, 3] = 0.5
@@ -189,6 +189,40 @@ class Initializer:
             P0[6, 6] = 1.0
             P0[7, 7] = 0.3   
             P0[8, 8] = 1.0
+        elif self.motion_model_type == "adaptive_omega_oscillator":
+            X0 = np.array([
+                [pos_mean[0]],
+                [pos_mean[1]],
+                [0.0],       # z
+                [yaw_mean],
+                [0.0],       # vx
+                [0.0],       # vy
+                [0.0],       # vz
+                [0.0],       # omega
+            ])
+            P0[2, 2] = 1.0
+            P0[3, 3] = 0.5
+            P0[4, 4] = 1.0
+            P0[5, 5] = 1.0  
+            P0[6, 6] = 1.0
+            P0[7, 7] = 0.5
+        elif self.motion_model_type == "constant_acceleration_z":
+            X0 = np.array([
+                [pos_mean[0]],
+                [pos_mean[1]],
+                [0.0],       # z
+                [yaw_mean],
+                [0.0],       # vx
+                [0.0],       # vy
+                [0.0],       # vz
+                [0.0],       # az
+            ])
+            P0[2, 2] = 1.0
+            P0[3, 3] = 0.5
+            P0[4, 4] = 1.0
+            P0[5, 5] = 1.0  
+            P0[6, 6] = 1.0
+            P0[7, 7] = 1.0
         t0 = stamp.sec + stamp.nanosec * 1e-9
         self.log_info(f"Initialization successful, initial state: {X0.flatten()}")
         self.init_buffer.clear()

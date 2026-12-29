@@ -7,11 +7,13 @@ class EKFCore:
             z_water=0.0,
             state_dim=5, 
             outlier_threshold=0.0, 
+            gating_enable=True,
             logger=None
             ):
         
         self.z_water = z_water
         self.state_dim = state_dim
+        self.gating_enable = gating_enable
         self.outlier_threshold = outlier_threshold
         self.last_t : float | None = None
         self.initialized = False
@@ -48,7 +50,7 @@ class EKFCore:
                 self.logger.info("Gating failed: S singular")
             return self.X, self.P, "invalid"
         d2 = float(innov.T @ S_inv @ innov)
-        if d2 > self.outlier_threshold:
+        if self.gating_enable and d2 > self.outlier_threshold:
             self.nr_of_consecutive_outliers += 1
             if self.logger:
                 self.logger.info(f"Outlier detected with mahalanobis distance squared: {d2:.3f}")

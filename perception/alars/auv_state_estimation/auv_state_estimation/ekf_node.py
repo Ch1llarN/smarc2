@@ -7,7 +7,7 @@ from collections import deque
 import rclpy
 from rclpy.time import Time
 from rclpy.node import Node
-from geometry_msgs.msg import PolygonStamped, TransformStamped, PoseWithCovarianceStamped, Vector3Stamped
+from geometry_msgs.msg import PolygonStamped, TransformStamped, PoseWithCovarianceStamped, Point32
 from std_msgs.msg import Float32MultiArray
 from nav_msgs.msg import Odometry
 from scipy.stats import chi2
@@ -20,7 +20,15 @@ from .noise_models import NoiseModels
 from .initializer import Initializer
 from .visualization import create_pose_msg, create_transform_msg
 from .geometry_utils import residual_z, wrap
-from .motion_model import DepthModel, DoubleOscillatorModel, OscillatorModel, PitchModel, SurfaceModel, PitchModel
+from .motion_model import (
+    SurfaceModel,
+    DepthModel,
+    OscillatorModel,
+    DoubleOscillatorModel,
+    PitchModel,
+    AdaptiveOmegaOscillatorModel,
+    ConstantAccelerationZModel,
+)
 
 from std_srvs.srv import Trigger
 
@@ -49,6 +57,11 @@ class EKFNode(Node):
         self.pub = self.create_publisher(PoseWithCovarianceStamped, self.topic_estimated_pose, 10)
         self.pub_status = self.create_publisher(Float32MultiArray, self.topic_ekf_status, 10) 
 
+        self.topic_ekf_debug = "/M350/alars_ekf/debug"
+        self.pub_debug = self.create_publisher(Float32MultiArray, self.topic_ekf_debug, 50)
+        self.topic_predicted_box = "/M350/alars_ekf/predicted_box"
+        self.pub_predicted_box = self.create_publisher(PolygonStamped, self.topic_predicted_box, 10)
+
         self.sub_pose = self.create_subscription(PolygonStamped, self.topic_in_poly, self.poly_cb, 10)
         self.sub_odom = self.create_subscription(Odometry, self.topic_odom, self.odom_cb, 10)
         self.sub_head = self.create_subscription(PolygonStamped, self.topic_input_auv_head, self.head_cb, 10)
@@ -64,6 +77,8 @@ class EKFNode(Node):
 
         self.last_innovation_norm = -1.0
         self.nr_of_consecutive_invalid_measurements = 0
+
+        self.eval_start_time = None
 
         self.initialize_components()
 
@@ -115,14 +130,14 @@ class EKFNode(Node):
                 q = transform.transform.rotation
                 self.current_cam_pos_map = np.array([t.x, t.y, t.z]) # Actually the optical frame
                 self.current_R_map_cam = R.from_quat([q.x, q.y, q.z, q.w]).as_matrix()
-                self.current_R_map_cam = self.current_R_map_cam 
+                R_adjustment = R.from_euler('x', np.deg2rad(-90)).as_matrix() 
+                self.current_R_map_cam = self.current_R_map_cam @ R_adjustment
                 self.q.popleft()
                 self.z(msg, transform)
                 self.last_processed_measurement_time = arrival
                 continue
             else:
-                self.log_info(f"Cant transform from {self.cam_frame} to {self.map_frame} at msg time, dropping msg.")
-                self.q.popleft()
+                self.log_info(f"Cant transform from {self.cam_frame} to {self.map_frame} at msg time, waiting...")
 
             wait_time = (now - arrival).nanoseconds * 1e-9
             if wait_time > 0.3:
@@ -185,14 +200,23 @@ class EKFNode(Node):
         stamp = msg.header.stamp
         t : float = stamp.sec + stamp.nanosec * 1e-9
         self.current_transform = transform
-        
-        z_center_img, z_alpha_img, z_len_px, z_wid_px, _ = self.measurement_model.extract_features(self.pol_to_array(msg))
+
+        pts = self.pol_to_array(msg)
+        pts = self.inject_outlier_if_enabled(pts, t)
+
+        z_center_img, z_alpha_img, z_len_px, z_wid_px, _ = self.measurement_model.extract_features(pts)
         if not self.ekf.initialized:
             init_result = self.initializer.try_initialize(stamp, z_center_img, z_alpha_img, self.measurement_model, self.current_cam_pos_map, self.current_R_map_cam)
             if init_result is None:
                 return
             X0, P0, t0 = init_result
+
+            if self.motion_model_type == "adaptive_omega_oscillator":
+                X0[7, 0] = 1.5
+                P0[7, 7] = 0.5 ** 2
+
             self.ekf.set_state(X0, P0, t0)
+            self.eval_start_time = t0
             self.ekf.initialized = True
             self.log_info("Initialization complete")
             return
@@ -215,26 +239,91 @@ class EKFNode(Node):
 
         X = self.predict_to_measurement_time(dt)
 
-        h = self.measurement_model.hx(X, cam_pos_map=self.current_cam_pos_map, R_map_cam=self.current_R_map_cam)
+        h, pred_box = self.measurement_model.hx(X, cam_pos_map=self.current_cam_pos_map, R_map_cam=self.current_R_map_cam)
         if h is None:
             self.nr_of_consecutive_invalid_measurements += 1
             self.log_info("Measurement function returned None, skipping update")
             return
 
-        H = self.measurement_model.numerical_H(X, cam_pos_map=self.current_cam_pos_map, R_map_cam=self.current_R_map_cam)
+        """H = self.measurement_model.numerical_H(X, cam_pos_map=self.current_cam_pos_map, R_map_cam=self.current_R_map_cam)
         J_pose = self.measurement_model.numerical_J_pose(X, cam_pos_map=self.current_cam_pos_map, R_map_cam=self.current_R_map_cam)
         R_meas = self.noise_models.build_image_measurement_covariance(z_center_img, self.lin_vel_map) + self.noise_models.project_pose_covariance_to_measurement(J_pose, self.lin_vel_map, self.ang_vel_map)
 
         innov = residual_z(z, h).reshape(z.shape[0], 1)
         self.last_innovation_norm = np.linalg.norm(innov)  
 
+        X, P, status = self.ekf.update(z, h, H, R_meas)"""
+
+        H = self.measurement_model.numerical_H(
+            X,
+            cam_pos_map=self.current_cam_pos_map,
+            R_map_cam=self.current_R_map_cam,
+        )
+
+        J_pose = self.measurement_model.numerical_J_pose(
+            X,
+            cam_pos_map=self.current_cam_pos_map,
+            R_map_cam=self.current_R_map_cam,
+        )
+
+        R_det = self.noise_models.build_image_measurement_covariance(
+            z_center_img,
+            self.lin_vel_map,
+        )
+
+        R_pose = self.noise_models.project_pose_covariance_to_measurement(
+            J_pose,
+            self.lin_vel_map,
+            self.ang_vel_map,
+        )
+
+        R_meas = R_det + R_pose
+
+        innov = residual_z(z, h).reshape(z.shape[0], 1)
+        self.last_innovation_norm = float(np.linalg.norm(innov))
+
+        S = H @ self.ekf.P @ H.T + R_meas
+        nis = float(innov.T @ np.linalg.pinv(S) @ innov)
+
         X, P, status = self.ekf.update(z, h, H, R_meas)
+
+        self.publish_debug(
+            stamp=stamp,
+            status=status,
+            dt=dt,
+            z=z,
+            h=h,
+            innov=innov,
+            R_det=R_det,
+            R_pose=R_pose,
+            R_meas=R_meas,
+            S=S,
+            nis=nis,
+        )
+
+
         if status == "outlier" or status == "invalid":
             self.nr_of_consecutive_invalid_measurements += 1
         elif status == "updated":
             self.nr_of_consecutive_invalid_measurements = 0
-        self.log_info(f"Update successful. Post-update state: {X.flatten()[:3]}")
+            self.log_info(f"Update successfull. Post-update state: {X.flatten()[:3]}")
+            self.log_info(f"Updated omega: {X[7, 0]}" if self.motion_model_type == "adaptive_omega_oscillator" else "")
         self.publish_estimate(stamp)
+        self.publish_predicted_box(stamp, pred_box)
+    
+    def publish_predicted_box(self, stamp, box):
+        if box is None:
+            return
+        self.get_logger().info(f"Publishing predicted box with corners: {box}")
+        msg = PolygonStamped()
+        msg.header.stamp = stamp
+        msg.header.frame_id = self.map_frame
+        for corner in box:
+            p = Point32()
+            p.x = float(corner[0])
+            p.y = float(corner[1])
+            msg.polygon.points.append(p)
+        self.pub_predicted_box.publish(msg)
     
     def publish_estimate(self, stamp):
         # publishes the current state estimate as a PoseWithCovarianceStamped message and also broadcasts a TF.
@@ -264,9 +353,17 @@ class EKFNode(Node):
         now = self.get_clock().now().nanoseconds * 1e-9
         time_since_last_meas = now - self.ekf.last_t
         if time_since_last_meas > max_time_without_meas:
-            self.log_info(f"Time since last measurement is {time_since_last_meas:.3f}s, exceeding max time without measurement {max_time_without_meas}s. Predicting to current time.")
+            self.log_info(
+                f"Time since last measurement is {time_since_last_meas:.3f}s, "
+                f"exceeding max time without measurement {max_time_without_meas}s. "
+                f"Predicting to current time."
+            )
+
+            stamp = self.get_clock().now().to_msg()
             self.predict_to_measurement_time(time_since_last_meas)
-            self.publish_estimate(self.get_clock().now().to_msg())
+
+            self.publish_estimate(stamp)
+            self.publish_prediction_debug(stamp, time_since_last_meas)
 
     def publish_status(self):
         # publishes information regarding the status of the filter.
@@ -313,9 +410,10 @@ class EKFNode(Node):
             self.water_surface_height,
             state_dim=self.state_dim,
             outlier_threshold=self.outlier_threshold, # type: ignore
-            #logger=self.get_logger(),
+            gating_enable=self.gating_enable,
+            logger=self.get_logger(),
         )
-
+        self.initializer.init_buffer.clear()
         self.flip_buffer = [-1]
         self.current_transform = None
         self.current_cam_pos_map = None
@@ -337,6 +435,8 @@ class EKFNode(Node):
                 sigma_a=self.sigma_a_xy,
                 sigma_z=self.depth_sigma_z_process,
                 sigma_yaw=self.sigma_yaw,
+                k_z=self.depth_k_z,
+                d_z=self.depth_d_z,
             )
         elif model_type == "pitch":
             return PitchModel(
@@ -344,6 +444,8 @@ class EKFNode(Node):
                 sigma_z=self.depth_sigma_z_process,
                 sigma_yaw=self.sigma_yaw,
                 sigma_pitch=self.sigma_pitch_process,
+                k_pitch=self.pitch_k_pitch,
+                d_pitch=self.pitch_d_pitch,
             )
         elif model_type == "oscillator":
             return OscillatorModel(
@@ -363,6 +465,12 @@ class EKFNode(Node):
                 zeta_slow=self.double_oscillator_zeta_slow,
                 omega_fast=self.double_oscillator_omega_fast,
                 zeta_fast=self.double_oscillator_zeta_fast,
+            )
+        elif model_type == "adaptive_omega_oscillator":
+            return AdaptiveOmegaOscillatorModel(
+            )
+        elif model_type == "constant_acceleration_z":
+            return ConstantAccelerationZModel(
             )
         else:
             raise ValueError(f"Unknown motion model type: {model_type}")
@@ -429,8 +537,155 @@ class EKFNode(Node):
             self.water_surface_height,
             state_dim=self.state_dim,
             outlier_threshold=self.outlier_threshold, # type: ignore
+            gating_enable=self.gating_enable,
             logger=self.get_logger(),   
         )
+
+    def _pad_to_5(self, a, fill=np.nan):
+        out = np.full(5, fill, dtype=float)
+        if a is None:
+            return out
+        flat = np.asarray(a, dtype=float).reshape(-1)
+        n = min(len(flat), 5)
+        out[:n] = flat[:n]
+        return out
+
+    def _diag_pad_to_5(self, M, fill=np.nan):
+        out = np.full(5, fill, dtype=float)
+        if M is None:
+            return out
+        d = np.diag(np.asarray(M, dtype=float))
+        n = min(len(d), 5)
+        out[:n] = d[:n]
+        return out
+
+    def _diag_pad_to_10(self, M, fill=np.nan):
+        out = np.full(10, fill, dtype=float)
+        if M is None:
+            return out
+        d = np.diag(np.asarray(M, dtype=float))
+        n = min(len(d), 10)
+        out[:n] = d[:n]
+        return out
+
+    def _status_to_code(self, status):
+        if status == "updated":
+            return 1.0
+        if status == "outlier":
+            return 2.0
+        if status == "invalid":
+            return 3.0
+        if status == "predicted":
+            return 4.0
+        return 0.0
+
+    def publish_prediction_debug(self, stamp, dt):
+        z_nan = np.full((self.meas_dim, 1), np.nan)
+        M_nan = np.full((self.meas_dim, self.meas_dim), np.nan)
+
+        self.publish_debug(
+            stamp=stamp,
+            status="predicted",
+            dt=dt,
+            z=z_nan,
+            h=z_nan,
+            innov=z_nan,
+            R_det=M_nan,
+            R_pose=M_nan,
+            R_meas=M_nan,
+            S=M_nan,
+            nis=np.nan,
+    )
+
+    def publish_debug(
+        self,
+        stamp,
+        status,
+        dt,
+        z,
+        h,
+        innov,
+        R_det,
+        R_pose,
+        R_meas,
+        S,
+        nis,
+    ):
+        msg = Float32MultiArray()
+
+        t = stamp.sec + stamp.nanosec * 1e-9
+        z5 = self._pad_to_5(z)
+        h5 = self._pad_to_5(h)
+        innov5 = self._pad_to_5(innov)
+
+        r_det5 = self._diag_pad_to_5(R_det)
+        r_pose5 = self._diag_pad_to_5(R_pose)
+        r_meas5 = self._diag_pad_to_5(R_meas)
+        s5 = self._diag_pad_to_5(S)
+
+        p10 = self._diag_pad_to_10(self.ekf.P)
+
+        if self.current_cam_pos_map is None:
+            cam_pos = np.full(3, np.nan)
+        else:
+            cam_pos = np.asarray(self.current_cam_pos_map, dtype=float).reshape(3)
+
+        cam_speed = float(np.linalg.norm(self.lin_vel_map))
+        cam_ang_speed = float(np.linalg.norm(self.ang_vel_map))
+        cov_trace = float(np.trace(self.ekf.P)) if self.ekf.P is not None else np.nan
+
+        msg.data = [
+            float(t),
+            self._status_to_code(status),
+            float(self.meas_dim),
+            float(dt),
+            float(nis),
+            float(self.outlier_threshold),
+            float(np.linalg.norm(innov)),
+            cov_trace,
+
+            float(cam_pos[0]),
+            float(cam_pos[1]),
+            float(cam_pos[2]),
+            cam_speed,
+            cam_ang_speed,
+
+            *[float(v) for v in z5],
+            *[float(v) for v in h5],
+            *[float(v) for v in innov5],
+
+            *[float(v) for v in r_det5],
+            *[float(v) for v in r_pose5],
+            *[float(v) for v in r_meas5],
+            *[float(v) for v in s5],
+
+            *[float(v) for v in p10],
+        ]
+
+        self.pub_debug.publish(msg)
+
+    def inject_outlier_if_enabled(self, pts_norm: np.ndarray, t: float) -> np.ndarray:
+        if not getattr(self, "outlier_enable", False):
+            return pts_norm
+
+        if self.eval_start_time is None:
+            return pts_norm
+
+        t_rel = t - self.eval_start_time
+
+        if not (self.outlier_start_time <= t_rel <= self.outlier_end_time):
+            return pts_norm
+
+        pts_out = np.array(pts_norm, dtype=float, copy=True)
+        pts_out[:, 0] += self.outlier_shift_x_norm
+        pts_out[:, 1] += self.outlier_shift_y_norm
+
+        self.get_logger().warn(
+            f"Injected synthetic OBB outlier at t_rel={t_rel:.2f}: "
+            f"shift=({self.outlier_shift_x_norm:.2f}, {self.outlier_shift_y_norm:.2f})"
+        )
+
+        return pts_out
 
     def get_params(self):
         PARAMS = [
@@ -464,6 +719,8 @@ class EKFNode(Node):
             ("depth.d_z", 0.1),
 
             ("pitch.sigma_pitch_process", 15.0), 
+            ("pitch.k_pitch", 0.4),
+            ("pitch.d_pitch", 0.1),
 
             ("oscillator.sigma_z_process", 5.0),
             ("oscillator.omega", 2.0),
@@ -515,6 +772,7 @@ class EKFNode(Node):
             ("initialization.max_yaw_spread", 0.7),
 
             ("gating.prob", 0.99),
+            ("gating.enable", True),
 
             # jacobian epsilons for numerical differentiation
             ("jacobian.eps_state_pos", 1e-3),
@@ -531,6 +789,20 @@ class EKFNode(Node):
         
         self.declare_parameters(namespace="", parameters=PARAMS)
 
+        self.declare_parameter("outlier_injection.enable", True)
+        self.declare_parameter("outlier_injection.start_time", 10.0)
+        self.declare_parameter("outlier_injection.end_time", 10.5)
+        self.declare_parameter("outlier_injection.shift_x_norm", -0.25)
+        self.declare_parameter("outlier_injection.shift_y_norm", -0.25)
+        self.declare_parameter("outlier_injection.flip_alpha", False)
+
+        self.outlier_enable = self.get_parameter("outlier_injection.enable").value
+        self.outlier_start_time = float(self.get_parameter("outlier_injection.start_time").value)
+        self.outlier_end_time = float(self.get_parameter("outlier_injection.end_time").value)
+        self.outlier_shift_x_norm = float(self.get_parameter("outlier_injection.shift_x_norm").value)
+        self.outlier_shift_y_norm = float(self.get_parameter("outlier_injection.shift_y_norm").value)
+        self.outlier_flip_alpha = bool(self.get_parameter("outlier_injection.flip_alpha").value)
+
         self.water_surface_height :float = self.get_parameter("environment.water_surface_height").get_parameter_value().double_value
 
         self.obb_length_m :float = self.get_parameter("obb.length_m").get_parameter_value().double_value
@@ -546,7 +818,9 @@ class EKFNode(Node):
         self.depth_k_z : float = self.get_parameter("depth.k_z").get_parameter_value().double_value
         self.depth_d_z : float = self.get_parameter("depth.d_z").get_parameter_value().double_value
 
-        self.sigma_pitch_process : float = self.get_parameter("pitch.sigma_pitch_process").get_parameter_value().double_value
+        self.sigma_pitch_process : float = np.deg2rad(self.get_parameter("pitch.sigma_pitch_process").get_parameter_value().double_value)
+        self.pitch_k_pitch : float = self.get_parameter("pitch.k_pitch").get_parameter_value().double_value
+        self.pitch_d_pitch : float = self.get_parameter("pitch.d_pitch").get_parameter_value().double_value
 
         self.oscillator_sigma_z_process : float = self.get_parameter("oscillator.sigma_z_process").get_parameter_value().double_value
         self.oscillator_omega : float = self.get_parameter("oscillator.omega").get_parameter_value().double_value
@@ -591,6 +865,7 @@ class EKFNode(Node):
         self.init_yaw_max_spread :float = np.deg2rad(self.get_parameter("initialization.max_yaw_spread").get_parameter_value().double_value)
 
         self.gating_prob :float = self.get_parameter("gating.prob").get_parameter_value().double_value
+        self.gating_enable :bool = self.get_parameter("gating.enable").get_parameter_value().bool_value
 
         self.eps_state_pos :float = self.get_parameter("jacobian.eps_state_pos").get_parameter_value().double_value
         self.eps_state_yaw :float = self.get_parameter("jacobian.eps_state_yaw").get_parameter_value().double_value

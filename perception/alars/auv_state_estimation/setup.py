@@ -31,6 +31,16 @@ setup(
         'console_scripts': [
             'projection = auv_state_estimation.projection:main',
             'ekf_node = auv_state_estimation.ekf_node:main',
+            'kf_cv_node = auv_state_estimation.kf_cv_node:main',
+            'baseline_plot = auv_state_estimation.baseline_plot:main',
+            'baseline_eval_node = auv_state_estimation.baseline_eval_node:main',
+            'estimator_eval_node = auv_state_estimation.eval:main',
+            'eval_plot = auv_state_estimation.eval_plot:main',
+            'obb_overlay_node = auv_state_estimation.obb_overlay_node:main',
+            'dataset_logger_node = auv_state_estimation.dataset_logger_node:main',
+            'offline_ekf_runner = auv_state_estimation.offline_ekf_runner:main',
+            'offline_baseline_runner = auv_state_estimation.offline_baseline_runner:main',
+            'offline_ekf_runner_robustness = auv_state_estimation.offline_ekf_runner_robustness:main',
         ],
     },
 )

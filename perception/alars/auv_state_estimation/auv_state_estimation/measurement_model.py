@@ -122,7 +122,7 @@ class MeasurementModel:
 
         if self.motion_model_type == "surface":
             yaw_idx = 2
-        elif self.motion_model_type in ["depth", "depth9d", "wave", "oscillator", "double_oscillator", "pitch"]:
+        elif self.motion_model_type in ["depth", "depth9d", "wave", "oscillator", "double_oscillator", "pitch", "adaptive_omega_oscillator", "constant_acceleration_z"]:
             yaw_idx = 3
             
         for i in range(self.state_dim):
@@ -137,8 +137,8 @@ class MeasurementModel:
                 x_plus_eps[i, 0] = wrap(x_plus_eps[i, 0])
                 x_minus_eps[i, 0] = wrap(x_minus_eps[i, 0])
 
-            z_plus_eps = self.hx(x_plus_eps, cam_pos_map, R_map_cam)
-            z_minus_eps = self.hx(x_minus_eps, cam_pos_map, R_map_cam)
+            z_plus_eps, _ = self.hx(x_plus_eps, cam_pos_map, R_map_cam)
+            z_minus_eps, _ = self.hx(x_minus_eps, cam_pos_map, R_map_cam)
 
             if z_plus_eps is None or z_minus_eps is None:
                 return None
@@ -174,8 +174,8 @@ class MeasurementModel:
             delta_minus[i] = -eps
             cam_pos_p, R_map_cam_p = self.cam_pose_perturbation(cam_pos_map, R_map_cam, delta_plus)
             cam_pos_m, R_map_cam_m = self.cam_pose_perturbation(cam_pos_map, R_map_cam, delta_minus)
-            z_plus = self.hx(x_ref, cam_pos_p, R_map_cam_p)
-            z_minus = self.hx(x_ref, cam_pos_m, R_map_cam_m)
+            z_plus, _ = self.hx(x_ref, cam_pos_p, R_map_cam_p)
+            z_minus, _ = self.hx(x_ref, cam_pos_m, R_map_cam_m)
             if z_plus is None or z_minus is None:
                 return None
             dz = residual_z(z_plus, z_minus) / (2.0 * eps)
@@ -203,6 +203,18 @@ class MeasurementModel:
             pitch = 0.0
         elif self.motion_model_type == "pitch":
             px, py, pz, yaw, pitch = state[:5]
+        elif self.motion_model_type == "adaptive_omega_oscillator":
+            px = state[0]
+            py = state[1]
+            pz = state[2]
+            yaw = state[3]
+            pitch = 0.0
+        elif self.motion_model_type == "constant_acceleration_z":
+            px = state[0]
+            py = state[1]
+            pz = state[2]
+            yaw = state[3]
+            pitch = 0.0
         else:
             raise ValueError(f"Unknown motion model type: {self.motion_model_type}")
         center = np.array([px, py, pz])
@@ -234,9 +246,9 @@ class MeasurementModel:
         expected_meas = self.get_obb_features(box)
         z_center_img, z_alpha_img, z_len_px, z_wid_px = expected_meas
         if self.motion_model_type == "surface":
-            return np.array([[z_center_img[0]], [z_center_img[1]], [z_alpha_img]])
+            return np.array([[z_center_img[0]], [z_center_img[1]], [z_alpha_img]]), box
         else:
-            return np.array([[z_center_img[0]], [z_center_img[1]], [z_alpha_img], [z_len_px], [z_wid_px]])
+            return np.array([[z_center_img[0]], [z_center_img[1]], [z_alpha_img], [z_len_px], [z_wid_px]]), box
 
     def orthonormal_basis(self, axis):
 

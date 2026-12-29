@@ -230,10 +230,10 @@ else
     CAM_CALIBRATION_FILE="z1_720p_cam_params.yaml"
     YOLO_MODEL="yolo_model_2cls_may.pt" # Options: alars_labeling_training/trained_models
     if [[ $USE_SIM_TIME = "True" ]]; then
-        YOLO_DEVICE=cpu
+        YOLO_DEVICE=cuda
         CAM_CALIBRATION_FILE="sim_1080p_cam_params.yaml"
         # seems to be doing better in sim
-        YOLO_MODEL="yolo_model_2cls_mixed.pt"
+        YOLO_MODEL="yolo_model_2cls_may.pt"
     fi
     YOLO_CMD="ros2 launch alars_auv_perception alars_yolo_detector.launch.py \
     robot_name:=$ROBOT_NAME \
